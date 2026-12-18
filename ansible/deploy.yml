@@ -2,12 +2,11 @@
 - name: Blue-Green Deploy (without Docker Compose)
   hosts: local
   gather_facts: no
-  become: yes                    # нужно для записи в /etc/nginx
+  become: yes
   vars:
     project_dir: "{{ playbook_dir }}/.."
     target_color: "{{ target_color }}"
     app_version: "{{ app_version }}"
-    force_fail: "{{ force_fail | default(false) | bool }}"
 
   tasks:
     - name: Read current active color
@@ -69,18 +68,18 @@
         exit 1
       register: health
       become: no
-      failed_when: health.rc != 0 and not force_fail
-      ignore_errors: "{{ force_fail }}"
+      failed_when: health.rc != 0 and not (force_fail | default(false) | bool)
+      ignore_errors: "{{ force_fail | default(false) | bool }}"
 
     - name: Force fail (for negative scenario)
       fail:
         msg: "Симуляция сломанного релиза (force_fail=true)"
-      when: force_fail | bool
+      when: force_fail | default(false) | bool
 
     - name: Fail on real healthcheck error
       fail:
         msg: "Healthcheck failed. Keeping active color {{ active_color }}"
-      when: health.rc != 0
+      when: health.rc != 0 and not (force_fail | default(false) | bool)
 
     - name: Update active_color.txt
       copy:
