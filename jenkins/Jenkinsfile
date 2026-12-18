@@ -1,0 +1,56 @@
+pipeline {
+    agent any
+
+    parameters {
+        string(name: 'APP_VERSION', defaultValue: '1.0.0', description: 'Версия приложения')
+        choice(name: 'TARGET_COLOR', choices: ['auto', 'blue', 'green'], description: 'Целевой цвет')
+        booleanParam(name: 'FORCE_FAIL', defaultValue: false, description: 'Симулировать сломанный релиз')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Determine target color') {
+            steps {
+                script {
+                    def active = sh(script: 'cat active_color.txt', returnStdout: true).trim()
+                    env.ACTIVE_COLOR = active
+
+                    if (params.TARGET_COLOR == 'auto') {
+                        env.TARGET_COLOR = (active == 'blue') ? 'green' : 'blue'
+                    } else {
+                        env.TARGET_COLOR = params.TARGET_COLOR
+                    }
+                    echo "Active: ${env.ACTIVE_COLOR} → Target: ${env.TARGET_COLOR}"
+                }
+            }
+        }
+
+        stage('Ansible Deploy') {
+            steps {
+                sh """
+                    ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
+                      -e "target_color=${env.TARGET_COLOR}" \
+                      -e "app_version=${params.APP_VERSION}" \
+                      -e "force_fail=${params.FORCE_FAIL}"
+                """
+            }
+        }
+    }
+
+    post {
+        always {
+            sh './scripts/status.sh || true'
+        }
+        success {
+            echo "=== SUCCESS: traffic switched ==="
+        }
+        failure {
+            echo "=== FAILURE: traffic remains on previous color ==="
+        }
+    }
+}
