@@ -1,64 +1,73 @@
 pipeline {
     agent any
 
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
     parameters {
-        string(name: 'APP_VERSION', defaultValue: '1.0.0', description: 'Версия приложения')
-        choice(name: 'TARGET_COLOR', choices: ['auto', 'blue', 'green'], description: 'Целевой цвет')
-        booleanParam(name: 'FORCE_FAIL', defaultValue: false, description: 'Симулировать сломанный релиз')
+        string(name: 'APP_VERSION', defaultValue: '1.0.1', description: 'Версия приложения (например, 1.0.1)')
+        choice(name: 'TARGET_COLOR', choices: ['auto', 'blue', 'green'], description: 'Целевое окружение')
+        booleanParam(name: 'FORCE_FAIL', defaultValue: false, description: 'Симулировать ошибку до переключения трафика')
     }
 
     environment {
-        PROJECT_DIR = '/home/rkozhanov/blue-green-bg'
+        STATE_FILE = '/var/lib/blue-green-bg/active_color.txt'
     }
 
     stages {
         stage('Checkout') {
             steps {
                 checkout scm
+                sh 'test -f app/Dockerfile && test -f ansible/deploy.yml'
             }
         }
 
-        stage('Validate parameters and determine target') {
+        stage('Validate and select target') {
             steps {
                 script {
                     if (!(params.APP_VERSION ==~ /^[A-Za-z0-9._-]+$/)) {
-                        error("Некорректная APP_VERSION: разрешены только буквы, цифры, точка, дефис и подчёркивание")
+                        error('APP_VERSION может содержать только латинские буквы, цифры, точку, дефис и подчёркивание')
                     }
 
                     def active = sh(
-                        script: "tr -d '\\r\\n' < '${env.PROJECT_DIR}/active_color.txt'",
+                        script: "test -r '${env.STATE_FILE}' && tr -d '\\r\\n' < '${env.STATE_FILE}'",
                         returnStdout: true
                     ).trim()
 
                     if (!(active in ['blue', 'green'])) {
-                        error("Некорректное значение active_color.txt: '${active}'. Ожидается blue или green.")
+                        error("Некорректное состояние '${active}' в ${env.STATE_FILE}. Сначала выполни scripts/start-infra.sh")
                     }
 
                     env.ACTIVE_COLOR = active
-                    env.TARGET_COLOR = (params.TARGET_COLOR == 'auto')
-                        ? (active == 'blue' ? 'green' : 'blue')
-                        : params.TARGET_COLOR
-
-                    if (!(env.TARGET_COLOR in ['blue', 'green'])) {
-                        error("Некорректный целевой цвет: ${env.TARGET_COLOR}")
+                    if (params.TARGET_COLOR == 'auto') {
+                        env.TARGET_COLOR = active == 'blue' ? 'green' : 'blue'
+                    } else {
+                        env.TARGET_COLOR = params.TARGET_COLOR
                     }
 
                     if (env.TARGET_COLOR == env.ACTIVE_COLOR) {
-                        error("Деплой отменён: ${env.TARGET_COLOR} уже является активным цветом. Выбери auto или неактивный цвет.")
+                        error("Целевой цвет ${env.TARGET_COLOR} уже активен. Выбери auto или неактивный цвет.")
                     }
 
-                    echo "Active: ${env.ACTIVE_COLOR} -> Target: ${env.TARGET_COLOR}; version=${params.APP_VERSION}"
+                    echo "Активный цвет: ${env.ACTIVE_COLOR}; новый релиз: ${env.TARGET_COLOR}; версия: ${params.APP_VERSION}"
                 }
             }
         }
 
-        stage('Ansible Deploy') {
+        stage('Build, health check and switch') {
             steps {
-                sh '''#!/bin/bash
+                sh '''#!/usr/bin/env bash
                     set -euo pipefail
-                    ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \\
-                      -e "target_color=${TARGET_COLOR}" \\
-                      -e "app_version=${APP_VERSION}" \\
+                    ansible-playbook \
+                      -i ansible/inventory.ini \
+                      ansible/deploy.yml \
+                      -e "project_dir=${WORKSPACE}" \
+                      -e "state_file=${STATE_FILE}" \
+                      -e "target_color=${TARGET_COLOR}" \
+                      -e "app_version=${APP_VERSION}" \
                       -e "force_fail=${FORCE_FAIL}"
                 '''
             }
@@ -67,13 +76,15 @@ pipeline {
 
     post {
         always {
-            sh 'cd "$PROJECT_DIR" && ./scripts/status.sh || true'
+            sh '''#!/usr/bin/env bash
+                STATE_FILE="${STATE_FILE}" ./scripts/status.sh || true
+            '''
         }
         success {
-            echo '=== SUCCESS: traffic switched to the new color ==='
+            echo 'SUCCESS: новая версия проверена и трафик переключён.'
         }
         failure {
-            echo '=== FAILURE: active color should remain unchanged ==='
+            echo 'FAILURE: переключение не подтверждено; предыдущая версия должна остаться активной.'
         }
     }
 }

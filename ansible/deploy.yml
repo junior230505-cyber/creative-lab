@@ -1,195 +1,320 @@
 ---
-- name: Blue-Green Deploy (without Docker Compose)
+- name: Blue-Green deployment with verified Nginx switch
   hosts: local
   gather_facts: false
   become: true
 
   vars:
-    project_dir: "/home/rkozhanov/blue-green-bg"
-    nginx_site_available: "/etc/nginx/sites-available/blue-green"
-    nginx_site_enabled: "/etc/nginx/sites-enabled/blue-green"
-    nginx_conf_d: "/etc/nginx/conf.d/blue-green.conf"
-    nginx_active_config: ""
+    project_dir: "{{ playbook_dir | dirname }}"
+    state_file: /var/lib/blue-green-bg/active_color.txt
+    nginx_sites_available: /etc/nginx/sites-available
+    nginx_sites_enabled: /etc/nginx/sites-enabled
+    nginx_conf_d: /etc/nginx/conf.d
 
   tasks:
     - name: Validate deployment parameters
-      assert:
+      ansible.builtin.assert:
         that:
+          - target_color is defined
           - target_color in ['blue', 'green']
           - app_version is defined
-          - app_version | string | length > 0
           - app_version | string is match('^[A-Za-z0-9._-]+$')
-        fail_msg: "Переданы некорректные target_color или app_version."
+          - project_dir is directory
+        fail_msg: "Некорректные параметры деплоя или отсутствует каталог проекта."
+
+    - name: Check persistent deployment state
+      ansible.builtin.stat:
+        path: "{{ state_file }}"
+      register: state_stat
+
+    - name: Require initialized infrastructure
+      ansible.builtin.assert:
+        that:
+          - state_stat.stat.exists
+          - state_stat.stat.isreg
+        fail_msg: "Не найден {{ state_file }}. Сначала один раз запусти scripts/start-infra.sh."
 
     - name: Read current active color
-      slurp:
-        src: "{{ project_dir }}/active_color.txt"
+      ansible.builtin.slurp:
+        src: "{{ state_file }}"
       register: active_raw
 
     - name: Set deployment facts
-      set_fact:
+      ansible.builtin.set_fact:
         active_color: "{{ active_raw.content | b64decode | trim }}"
-        proxy_port: "{{ 3001 if target_color == 'blue' else 3002 }}"
-        old_proxy_port: "{{ 3001 if (active_raw.content | b64decode | trim) == 'blue' else 3002 }}"
+        target_port: "{{ 3001 if target_color == 'blue' else 3002 }}"
+        active_port: "{{ 3001 if (active_raw.content | b64decode | trim) == 'blue' else 3002 }}"
+        image_tag: "{{ target_color }}-{{ app_version }}"
 
-    - name: Validate active color and prevent deploying over it
-      assert:
+    - name: Validate state and protect the active environment
+      ansible.builtin.assert:
         that:
           - active_color in ['blue', 'green']
           - target_color != active_color
-        fail_msg: "Деплой отменён: target={{ target_color }}, active={{ active_color }}. Нельзя обновлять активный цвет."
+        fail_msg: "Отмена: active={{ active_color }}, target={{ target_color }}. Активный контейнер нельзя заменять."
 
-    - name: Show deployment plan
-      debug:
-        msg: "Active={{ active_color }} -> Target={{ target_color }} (port {{ proxy_port }}), version={{ app_version }}"
+    - name: Display deployment plan
+      ansible.builtin.debug:
+        msg: "{{ active_color }} (port {{ active_port }}) продолжает обслуживать пользователей; разворачиваем {{ target_color }} (port {{ target_port }}), version {{ app_version }}."
 
-    - name: Build image for target color
-      command:
+    - name: Verify the currently active environment before deployment
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ active_port }}/health"
+        method: GET
+        status_code: 200
+        return_content: true
+      register: active_health
+      retries: 5
+      delay: 1
+      until: active_health.status | default(0) == 200
+      become: false
+
+    # Build uses the Jenkins checkout, not a stale hard-coded directory on the server.
+    - name: Build versioned image from the checked-out source
+      ansible.builtin.command:
         argv:
           - docker
           - build
-          - --pull
-          - -t
+          - --tag
+          - "blue-green-app:{{ image_tag }}"
+          - --tag
           - "blue-green-app:{{ target_color }}"
           - "{{ project_dir }}/app"
       become: false
 
-    - name: Remove previous target container
-      shell: |
-        docker rm -f app-{{ target_color }} 2>/dev/null || true
-      args:
-        executable: /bin/bash
+    # Only the inactive color is removed. The active container keeps serving traffic.
+    - name: Remove previous inactive container
+      ansible.builtin.command:
+        argv: [docker, rm, --force, "app-{{ target_color }}"]
+      register: remove_inactive
+      failed_when: false
+      changed_when: remove_inactive.rc == 0
       become: false
 
-    - name: Start new target container
-      command:
+    - name: Start new inactive container
+      ansible.builtin.command:
         argv:
           - docker
           - run
-          - -d
+          - --detach
           - --name
           - "app-{{ target_color }}"
-          - -p
-          - "{{ proxy_port }}:3000"
-          - -e
+          - --publish
+          - "{{ target_port }}:3000"
+          - --env
           - "COLOR={{ target_color }}"
-          - -e
+          - --env
           - "APP_VERSION={{ app_version }}"
-          - -e
-          - "PORT=3000"
+          - --env
+          - PORT=3000
           - --restart
           - unless-stopped
-          - "blue-green-app:{{ target_color }}"
+          - "blue-green-app:{{ image_tag }}"
       become: false
 
-    - name: Wait for target container startup
-      pause:
-        seconds: 4
-
-    - name: Check target container health
-      uri:
-        url: "http://127.0.0.1:{{ proxy_port }}/health"
+    - name: Wait until the new container returns the expected version
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ target_port }}/health"
         method: GET
         status_code: 200
         return_content: true
-      register: health
-      retries: 12
+      register: target_health
+      retries: 20
       delay: 2
-      until: health.status | default(0) == 200
+      until:
+        - target_health.status | default(0) == 200
+        - (target_health.json | default({})).version | default('') == app_version
+        - (target_health.json | default({})).color | default('') == target_color
       failed_when: false
       become: false
 
-    - name: Stop deployment when health check failed
-      fail:
-        msg: "Health check failed for {{ target_color }} on port {{ proxy_port }}. Active color {{ active_color }} was not changed."
-      when: (health.status | default(0) != 200) and not (force_fail | default(false) | bool)
+    - name: Stop if the new version is not healthy
+      ansible.builtin.fail:
+        msg: "Health check failed for {{ target_color }}. {{ active_color }} remains active; Nginx was not changed."
+      when: >-
+        (target_health.status | default(0) != 200) or
+        ((target_health.json | default({})).version | default('') != app_version) or
+        ((target_health.json | default({})).color | default('') != target_color)
 
-    - name: Simulate failed release when requested
-      fail:
-        msg: "Симуляция сломанного релиза (force_fail=true). Активный цвет не изменён."
+    - name: Simulate a failed release before traffic switch
+      ansible.builtin.fail:
+        msg: "FORCE_FAIL=true: тестовая ошибка. Трафик остаётся на {{ active_color }}."
       when: force_fail | default(false) | bool
 
-    - name: Detect existing Nginx configuration location
-      stat:
-        path: "{{ nginx_site_available }}"
-      register: site_available_stat
+    - name: Detect Debian-style Nginx directories
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ nginx_sites_available }}"
+        - "{{ nginx_sites_enabled }}"
+        - "{{ nginx_conf_d }}"
+      register: nginx_dirs
 
-    - name: Detect enabled Nginx site
-      stat:
-        path: "{{ nginx_site_enabled }}"
-      register: site_enabled_stat
+    - name: Select Nginx configuration paths
+      ansible.builtin.set_fact:
+        use_debian_layout: "{{ nginx_dirs.results[0].stat.isdir | default(false) and nginx_dirs.results[1].stat.isdir | default(false) }}"
+        nginx_config_path: "{{ nginx_sites_available + '/blue-green' if (nginx_dirs.results[0].stat.isdir | default(false)) else nginx_conf_d + '/blue-green.conf' }}"
+        nginx_enabled_path: "{{ nginx_sites_enabled + '/blue-green' if (nginx_dirs.results[1].stat.isdir | default(false)) else '' }}"
 
-    - name: Detect conf.d Nginx configuration
-      stat:
-        path: "{{ nginx_conf_d }}"
-      register: conf_d_stat
+    - name: Ensure selected Nginx configuration directory exists
+      ansible.builtin.file:
+        path: "{{ nginx_config_path | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
 
-    - name: Select Nginx configuration path
-      set_fact:
-        nginx_active_config: "{{ nginx_conf_d if (conf_d_stat.stat.exists and not site_available_stat.stat.exists) else nginx_site_available }}"
+    - name: Check existing Blue-Green Nginx configuration
+      ansible.builtin.stat:
+        path: "{{ nginx_config_path }}"
+      register: nginx_config_stat
 
-    - name: Save current Nginx configuration if it exists
-      copy:
-        src: "{{ nginx_active_config }}"
-        dest: "{{ nginx_active_config }}.blue-green-backup"
+    - name: Check existing enabled Blue-Green site link
+      ansible.builtin.stat:
+        path: "{{ nginx_enabled_path }}"
+        follow: false
+      register: nginx_enabled_stat
+      when: use_debian_layout | bool
+
+    - name: Back up existing Blue-Green Nginx configuration
+      ansible.builtin.copy:
+        src: "{{ nginx_config_path }}"
+        dest: "{{ nginx_config_path }}.blue-green-backup"
         remote_src: true
         mode: preserve
-      when: (site_available_stat.stat.exists and nginx_active_config == nginx_site_available) or (conf_d_stat.stat.exists and nginx_active_config == nginx_conf_d)
+      when: nginx_config_stat.stat.exists
 
-    - name: Switch Nginx and commit active color only after successful reload
+    - name: Inspect Debian default site link
+      ansible.builtin.stat:
+        path: /etc/nginx/sites-enabled/default
+        follow: false
+      register: default_site_stat
+      when: use_debian_layout | bool
+
+    - name: Remember Debian default site target
+      ansible.builtin.command:
+        argv: [readlink, /etc/nginx/sites-enabled/default]
+      register: default_site_target
+      changed_when: false
+      when:
+        - use_debian_layout | bool
+        - default_site_stat.stat.islnk | default(false)
+
+    - name: Switch Nginx with rollback on any error
       block:
-        - name: Render Nginx configuration for target color
-          template:
-            src: nginx-blue-green.conf.j2
-            dest: "{{ nginx_active_config }}"
+        - name: Disable packaged default site so this proxy receives requests on port 80
+          ansible.builtin.file:
+            path: /etc/nginx/sites-enabled/default
+            state: absent
+          when:
+            - use_debian_layout | bool
+            - default_site_stat.stat.islnk | default(false)
+
+        - name: Render Nginx configuration for the new color
+          ansible.builtin.template:
+            src: templates/nginx-blue-green.conf.j2
+            dest: "{{ nginx_config_path }}"
             mode: '0644'
 
-        - name: Enable Nginx site on Debian or Ubuntu
-          file:
-            src: "{{ nginx_site_available }}"
-            dest: "{{ nginx_site_enabled }}"
+        - name: Enable Blue-Green site on Debian or Ubuntu
+          ansible.builtin.file:
+            src: "{{ nginx_config_path }}"
+            dest: "{{ nginx_enabled_path }}"
             state: link
-          when: nginx_active_config == nginx_site_available
+          when: use_debian_layout | bool
 
         - name: Validate Nginx configuration
-          command: nginx -t
+          ansible.builtin.command: nginx -t
           changed_when: false
 
-        - name: Reload Nginx
-          service:
+        - name: Gracefully reload Nginx
+          ansible.builtin.service:
             name: nginx
             state: reloaded
 
-        - name: Update active_color.txt after successful Nginx reload
-          copy:
+        - name: Verify that Nginx serves the expected new version
+          ansible.builtin.uri:
+            url: http://127.0.0.1/health
+            method: GET
+            headers:
+              Host: localhost
+            status_code: 200
+            return_content: true
+          register: nginx_health
+          retries: 10
+          delay: 1
+          until:
+            - nginx_health.status | default(0) == 200
+            - (nginx_health.json | default({})).version | default('') == app_version
+            - (nginx_health.json | default({})).color | default('') == target_color
+          failed_when: false
+          become: false
+
+        - name: Fail if Nginx does not serve the new release
+          ansible.builtin.fail:
+            msg: "Nginx не отдаёт ожидаемую версию {{ app_version }} из {{ target_color }}. Выполняется откат конфигурации."
+          when: >-
+            (nginx_health.status | default(0) != 200) or
+            ((nginx_health.json | default({})).version | default('') != app_version) or
+            ((nginx_health.json | default({})).color | default('') != target_color)
+
+        # Commit state only after the actual public Nginx endpoint was verified.
+        - name: Commit active color after successful Nginx verification
+          ansible.builtin.copy:
             content: "{{ target_color }}\n"
-            dest: "{{ project_dir }}/active_color.txt"
+            dest: "{{ state_file }}"
+            owner: root
+            group: root
             mode: '0644'
 
       rescue:
-        - name: Restore previous Nginx configuration when backup exists
-          copy:
-            src: "{{ nginx_active_config }}.blue-green-backup"
-            dest: "{{ nginx_active_config }}"
+        - name: Restore previous Nginx configuration when a backup exists
+          ansible.builtin.copy:
+            src: "{{ nginx_config_path }}.blue-green-backup"
+            dest: "{{ nginx_config_path }}"
             remote_src: true
             mode: preserve
-          when: (site_available_stat.stat.exists and nginx_active_config == nginx_site_available) or (conf_d_stat.stat.exists and nginx_active_config == nginx_conf_d)
+          when: nginx_config_stat.stat.exists
+
+        - name: Remove newly created Nginx configuration when there was no previous one
+          ansible.builtin.file:
+            path: "{{ nginx_config_path }}"
+            state: absent
+          when: not nginx_config_stat.stat.exists
+
+        - name: Remove newly created enabled-site link when there was no previous link
+          ansible.builtin.file:
+            path: "{{ nginx_enabled_path }}"
+            state: absent
+          when:
+            - use_debian_layout | bool
+            - not (nginx_enabled_stat.stat.exists | default(false))
+
+        - name: Restore Debian default site link if it was disabled
+          ansible.builtin.file:
+            src: "{{ default_site_target.stdout }}"
+            dest: /etc/nginx/sites-enabled/default
+            state: link
+          when:
+            - use_debian_layout | bool
+            - default_site_stat.stat.islnk | default(false)
+            - default_site_target.stdout is defined
 
         - name: Validate restored Nginx configuration
-          command: nginx -t
+          ansible.builtin.command: nginx -t
           changed_when: false
-          when: (site_available_stat.stat.exists and nginx_active_config == nginx_site_available) or (conf_d_stat.stat.exists and nginx_active_config == nginx_conf_d)
+          failed_when: false
 
-        - name: Reload Nginx with restored configuration
-          service:
+        - name: Reload Nginx with the previous configuration
+          ansible.builtin.service:
             name: nginx
             state: reloaded
-          when: (site_available_stat.stat.exists and nginx_active_config == nginx_site_available) or (conf_d_stat.stat.exists and nginx_active_config == nginx_conf_d)
+          failed_when: false
 
-        - name: Report failed switch
-          fail:
-            msg: "Не удалось переключить Nginx на {{ target_color }}. Предыдущий активный цвет в active_color.txt сохранён: {{ active_color }}. Проверь конфигурацию Nginx."
+        - name: Report deployment rollback
+          ansible.builtin.fail:
+            msg: "Переключение не выполнено. Активное состояние в {{ state_file }} не менялось; предыдущая конфигурация Nginx восстановлена. Проверь предыдущие ошибки в выводе Ansible."
 
-    - name: Show deployment result
-      debug:
-        msg: "Successfully switched traffic to {{ target_color }} version {{ app_version }}"
+    - name: Show verified deployment result
+      ansible.builtin.debug:
+        msg: "SUCCESS: Nginx отдаёт {{ target_color }} version {{ app_version }}; active state committed."
