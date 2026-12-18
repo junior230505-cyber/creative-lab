@@ -14,7 +14,7 @@ pipeline {
     }
 
     environment {
-        STATE_FILE = '/var/lib/blue-green-bg/active_color.txt'
+        STATE_FILE = '/home/rkozhanov/blue-green-bg/active_color.txt'
     }
 
     stages {
