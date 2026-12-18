@@ -7,6 +7,10 @@ pipeline {
         booleanParam(name: 'FORCE_FAIL', defaultValue: false, description: 'Симулировать сломанный релиз')
     }
 
+    environment {
+        PROJECT_DIR = '/home/rkozhanov/blue-green-bg'
+    }
+
     stages {
         stage('Checkout') {
             steps {
@@ -14,43 +18,62 @@ pipeline {
             }
         }
 
-        stage('Determine target color') {
+        stage('Validate parameters and determine target') {
             steps {
                 script {
-                    def active = sh(script: 'cat active_color.txt', returnStdout: true).trim()
-                    env.ACTIVE_COLOR = active
-
-                    if (params.TARGET_COLOR == 'auto') {
-                        env.TARGET_COLOR = (active == 'blue') ? 'green' : 'blue'
-                    } else {
-                        env.TARGET_COLOR = params.TARGET_COLOR
+                    if (!(params.APP_VERSION ==~ /^[A-Za-z0-9._-]+$/)) {
+                        error("Некорректная APP_VERSION: разрешены только буквы, цифры, точка, дефис и подчёркивание")
                     }
-                    echo "Active: ${env.ACTIVE_COLOR} → Target: ${env.TARGET_COLOR}"
+
+                    def active = sh(
+                        script: "tr -d '\\r\\n' < '${env.PROJECT_DIR}/active_color.txt'",
+                        returnStdout: true
+                    ).trim()
+
+                    if (!(active in ['blue', 'green'])) {
+                        error("Некорректное значение active_color.txt: '${active}'. Ожидается blue или green.")
+                    }
+
+                    env.ACTIVE_COLOR = active
+                    env.TARGET_COLOR = (params.TARGET_COLOR == 'auto')
+                        ? (active == 'blue' ? 'green' : 'blue')
+                        : params.TARGET_COLOR
+
+                    if (!(env.TARGET_COLOR in ['blue', 'green'])) {
+                        error("Некорректный целевой цвет: ${env.TARGET_COLOR}")
+                    }
+
+                    if (env.TARGET_COLOR == env.ACTIVE_COLOR) {
+                        error("Деплой отменён: ${env.TARGET_COLOR} уже является активным цветом. Выбери auto или неактивный цвет.")
+                    }
+
+                    echo "Active: ${env.ACTIVE_COLOR} -> Target: ${env.TARGET_COLOR}; version=${params.APP_VERSION}"
                 }
             }
         }
 
         stage('Ansible Deploy') {
             steps {
-                sh """
-                    ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
-                      -e "target_color=${env.TARGET_COLOR}" \
-                      -e "app_version=${params.APP_VERSION}" \
-                      -e "force_fail=${params.FORCE_FAIL}"
-                """
+                sh '''#!/bin/bash
+                    set -euo pipefail
+                    ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \\
+                      -e "target_color=${TARGET_COLOR}" \\
+                      -e "app_version=${APP_VERSION}" \\
+                      -e "force_fail=${FORCE_FAIL}"
+                '''
             }
         }
     }
 
     post {
         always {
-            sh './scripts/status.sh || true'
+            sh 'cd "$PROJECT_DIR" && ./scripts/status.sh || true'
         }
         success {
-            echo "=== SUCCESS: traffic switched ==="
+            echo '=== SUCCESS: traffic switched to the new color ==='
         }
         failure {
-            echo "=== FAILURE: traffic remains on previous color ==="
+            echo '=== FAILURE: active color should remain unchanged ==='
         }
     }
 }

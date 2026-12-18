@@ -1,120 +1,195 @@
 ---
 - name: Blue-Green Deploy (without Docker Compose)
   hosts: local
-  gather_facts: no
-  become: yes
+  gather_facts: false
+  become: true
+
   vars:
-    project_dir: "{{ playbook_dir }}/.."
-    target_color: "{{ target_color }}"
-    app_version: "{{ app_version }}"
+    project_dir: "/home/rkozhanov/blue-green-bg"
+    nginx_site_available: "/etc/nginx/sites-available/blue-green"
+    nginx_site_enabled: "/etc/nginx/sites-enabled/blue-green"
+    nginx_conf_d: "/etc/nginx/conf.d/blue-green.conf"
+    nginx_active_config: ""
 
   tasks:
+    - name: Validate deployment parameters
+      assert:
+        that:
+          - target_color in ['blue', 'green']
+          - app_version is defined
+          - app_version | string | length > 0
+          - app_version | string is match('^[A-Za-z0-9._-]+$')
+        fail_msg: "Переданы некорректные target_color или app_version."
+
     - name: Read current active color
       slurp:
         src: "{{ project_dir }}/active_color.txt"
       register: active_raw
-      become: no
 
-    - name: Set facts
+    - name: Set deployment facts
       set_fact:
         active_color: "{{ active_raw.content | b64decode | trim }}"
         proxy_port: "{{ 3001 if target_color == 'blue' else 3002 }}"
+        old_proxy_port: "{{ 3001 if (active_raw.content | b64decode | trim) == 'blue' else 3002 }}"
 
-    - name: Show plan
+    - name: Validate active color and prevent deploying over it
+      assert:
+        that:
+          - active_color in ['blue', 'green']
+          - target_color != active_color
+        fail_msg: "Деплой отменён: target={{ target_color }}, active={{ active_color }}. Нельзя обновлять активный цвет."
+
+    - name: Show deployment plan
       debug:
-        msg: "Active={{ active_color }} → Target={{ target_color }} (port {{ proxy_port }}) Version={{ app_version }}"
+        msg: "Active={{ active_color }} -> Target={{ target_color }} (port {{ proxy_port }}), version={{ app_version }}"
 
     - name: Build image for target color
-      command: docker build -t blue-green-app:{{ target_color }} {{ project_dir }}/app
-      args:
-        chdir: "{{ project_dir }}"
-      become: no
+      command:
+        argv:
+          - docker
+          - build
+          - --pull
+          - -t
+          - "blue-green-app:{{ target_color }}"
+          - "{{ project_dir }}/app"
+      become: false
 
-    - name: Stop and remove old target container
+    - name: Remove previous target container
       shell: |
-        docker stop app-{{ target_color }} || true
-        docker rm app-{{ target_color }} || true
-      become: no
-      ignore_errors: yes
+        docker rm -f app-{{ target_color }} 2>/dev/null || true
+      args:
+        executable: /bin/bash
+      become: false
 
     - name: Start new target container
-      shell: |
-        docker run -d \
-          --name app-{{ target_color }} \
-          -p {{ proxy_port }}:3000 \
-          -e COLOR={{ target_color }} \
-          -e APP_VERSION={{ app_version }} \
-          -e PORT=3000 \
-          --restart unless-stopped \
-          blue-green-app:{{ target_color }}
-      become: no
+      command:
+        argv:
+          - docker
+          - run
+          - -d
+          - --name
+          - "app-{{ target_color }}"
+          - -p
+          - "{{ proxy_port }}:3000"
+          - -e
+          - "COLOR={{ target_color }}"
+          - -e
+          - "APP_VERSION={{ app_version }}"
+          - -e
+          - "PORT=3000"
+          - --restart
+          - unless-stopped
+          - "blue-green-app:{{ target_color }}"
+      become: false
 
-    - name: Wait for container startup
+    - name: Wait for target container startup
       pause:
         seconds: 4
 
-    - name: Health check
-      shell: |
-        for i in $(seq 1 12); do
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:{{ proxy_port }}/health || echo "000")
-          if [ "$STATUS" = "200" ]; then
-            echo "Healthcheck OK"
-            exit 0
-          fi
-          echo "Attempt $i failed: $STATUS"
-          sleep 2
-        done
-        echo "Healthcheck FAILED"
-        exit 1
+    - name: Check target container health
+      uri:
+        url: "http://127.0.0.1:{{ proxy_port }}/health"
+        method: GET
+        status_code: 200
+        return_content: true
       register: health
-      become: no
-      failed_when: health.rc != 0 and not (force_fail | default(false) | bool)
-      ignore_errors: "{{ force_fail | default(false) | bool }}"
+      retries: 12
+      delay: 2
+      until: health.status | default(0) == 200
+      failed_when: false
+      become: false
 
-    - name: Force fail (for negative scenario)
+    - name: Stop deployment when health check failed
       fail:
-        msg: "Симуляция сломанного релиза (force_fail=true)"
+        msg: "Health check failed for {{ target_color }} on port {{ proxy_port }}. Active color {{ active_color }} was not changed."
+      when: (health.status | default(0) != 200) and not (force_fail | default(false) | bool)
+
+    - name: Simulate failed release when requested
+      fail:
+        msg: "Симуляция сломанного релиза (force_fail=true). Активный цвет не изменён."
       when: force_fail | default(false) | bool
 
-    - name: Fail on real healthcheck error
-      fail:
-        msg: "Healthcheck failed. Keeping active color {{ active_color }}"
-      when: health.rc != 0 and not (force_fail | default(false) | bool)
+    - name: Detect existing Nginx configuration location
+      stat:
+        path: "{{ nginx_site_available }}"
+      register: site_available_stat
 
-    - name: Update active_color.txt
+    - name: Detect enabled Nginx site
+      stat:
+        path: "{{ nginx_site_enabled }}"
+      register: site_enabled_stat
+
+    - name: Detect conf.d Nginx configuration
+      stat:
+        path: "{{ nginx_conf_d }}"
+      register: conf_d_stat
+
+    - name: Select Nginx configuration path
+      set_fact:
+        nginx_active_config: "{{ nginx_conf_d if (conf_d_stat.stat.exists and not site_available_stat.stat.exists) else nginx_site_available }}"
+
+    - name: Save current Nginx configuration if it exists
       copy:
-        content: "{{ target_color }}\n"
-        dest: "{{ project_dir }}/active_color.txt"
-      become: no
+        src: "{{ nginx_active_config }}"
+        dest: "{{ nginx_active_config }}.blue-green-backup"
+        remote_src: true
+        mode: preserve
+      when: (site_available_stat.stat.exists and nginx_active_config == nginx_site_available) or (conf_d_stat.stat.exists and nginx_active_config == nginx_conf_d)
 
-    - name: Generate Nginx config from template
-      template:
-        src: nginx-blue-green.conf.j2
-        dest: /etc/nginx/sites-available/blue-green
-        mode: '0644'
+    - name: Switch Nginx and commit active color only after successful reload
+      block:
+        - name: Render Nginx configuration for target color
+          template:
+            src: nginx-blue-green.conf.j2
+            dest: "{{ nginx_active_config }}"
+            mode: '0644'
 
-    - name: Enable site (Ubuntu/Debian)
-      file:
-        src: /etc/nginx/sites-available/blue-green
-        dest: /etc/nginx/sites-enabled/blue-green
-        state: link
-      ignore_errors: yes
+        - name: Enable Nginx site on Debian or Ubuntu
+          file:
+            src: "{{ nginx_site_available }}"
+            dest: "{{ nginx_site_enabled }}"
+            state: link
+          when: nginx_active_config == nginx_site_available
 
-    - name: Copy config for CentOS/RHEL style
-      copy:
-        src: /etc/nginx/sites-available/blue-green
-        dest: /etc/nginx/conf.d/blue-green.conf
-        remote_src: yes
-      ignore_errors: yes
+        - name: Validate Nginx configuration
+          command: nginx -t
+          changed_when: false
 
-    - name: Test Nginx configuration
-      command: nginx -t
+        - name: Reload Nginx
+          service:
+            name: nginx
+            state: reloaded
 
-    - name: Reload Nginx
-      service:
-        name: nginx
-        state: reloaded
+        - name: Update active_color.txt after successful Nginx reload
+          copy:
+            content: "{{ target_color }}\n"
+            dest: "{{ project_dir }}/active_color.txt"
+            mode: '0644'
 
-    - name: Success message
+      rescue:
+        - name: Restore previous Nginx configuration when backup exists
+          copy:
+            src: "{{ nginx_active_config }}.blue-green-backup"
+            dest: "{{ nginx_active_config }}"
+            remote_src: true
+            mode: preserve
+          when: (site_available_stat.stat.exists and nginx_active_config == nginx_site_available) or (conf_d_stat.stat.exists and nginx_active_config == nginx_conf_d)
+
+        - name: Validate restored Nginx configuration
+          command: nginx -t
+          changed_when: false
+          when: (site_available_stat.stat.exists and nginx_active_config == nginx_site_available) or (conf_d_stat.stat.exists and nginx_active_config == nginx_conf_d)
+
+        - name: Reload Nginx with restored configuration
+          service:
+            name: nginx
+            state: reloaded
+          when: (site_available_stat.stat.exists and nginx_active_config == nginx_site_available) or (conf_d_stat.stat.exists and nginx_active_config == nginx_conf_d)
+
+        - name: Report failed switch
+          fail:
+            msg: "Не удалось переключить Nginx на {{ target_color }}. Предыдущий активный цвет в active_color.txt сохранён: {{ active_color }}. Проверь конфигурацию Nginx."
+
+    - name: Show deployment result
       debug:
-        msg: "Successfully switched to {{ target_color }} version {{ app_version }}"
+        msg: "Successfully switched traffic to {{ target_color }} version {{ app_version }}"
